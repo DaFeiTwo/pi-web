@@ -514,6 +514,7 @@ export const koLocale: LocalePlugin = {
     "sidebar.new": "새 세션",
     "sidebar.newSessionTitle": "{path}에서 새 세션 시작",
     "sidebar.refresh": "새로고침",
+    "sidebar.sourceRepo": "GitHub에서 소스 보기",
     "sidebar.selectProject": "프로젝트 선택…",
     "sidebar.filterProjects": "프로젝트 검색…",
     "sidebar.noMatchingProjects": "일치하는 프로젝트 없음",
