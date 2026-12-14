@@ -518,6 +518,7 @@ export const ruLocale: LocalePlugin = {
     "sidebar.newSessionTitle": "Новая сессия в {path}",
     "sidebar.newSessionFolderGone": "{path} больше не существует. Выберите папку для нового сеанса",
     "sidebar.refresh": "Обновить",
+    "sidebar.sourceRepo": "Исходный код на GitHub",
     "sidebar.selectProject": "Выбрать проект…",
     "sidebar.filterProjects": "Фильтр проектов…",
     "sidebar.noMatchingProjects": "Нет подходящих проектов",
