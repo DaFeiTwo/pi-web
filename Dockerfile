@@ -30,11 +30,14 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends bash git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+# SHELL: pi-web's web terminal opens $SHELL and falls back to /bin/sh, which
+# is dash on Debian (no history, tab completion or [[ ]]).
 ENV NODE_ENV=production \
     PORT=30141 \
     PI_WEB_HOSTNAME=0.0.0.0 \
     PI_WEB_NO_OPEN=1 \
-    HOME=/data
+    HOME=/data \
+    SHELL=/bin/bash
 
 WORKDIR /app
 
