@@ -6,7 +6,7 @@ const jiti = createJiti(import.meta.url, {
   jsx: { runtime: "automatic" },
   tsconfigPaths: true,
 });
-const { BranchNavigator, buildActivePath, compressChain, hasSessionBranches, selectTopLevelBranches } = await jiti.import("./BranchNavigator.tsx");
+const { BranchNavigator, buildActivePath, compressChain, hasSessionBranches, rowEntryLabels, selectTopLevelBranches } = await jiti.import("./BranchNavigator.tsx");
 const React = await jiti.import("react");
 const { renderToStaticMarkup } = await jiti.import("react-dom/server");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
@@ -201,8 +201,12 @@ test("a locked navigator keeps the tree readable but offers no branch to switch 
   assert.match(unlocked, /second answer/);
   assert.equal((unlocked.match(/cursor:pointer/g) ?? []).length, 3);
   assert.doesNotMatch(unlocked, new RegExp(lockedNotice));
+  // Each branch is a button, so Tab reaches it and Enter switches to it.
+  assert.equal((unlocked.match(/<button/g) ?? []).length, 3);
+  assert.doesNotMatch(unlocked, /disabled/);
 
   const locked = render(true);
+  assert.equal((locked.match(/disabled/g) ?? []).length, 2);
   assert.match(locked, /second answer/);
   assert.match(locked, new RegExp(lockedNotice));
   // Only the panel header stays clickable; branch rows are not.
@@ -230,4 +234,85 @@ test("a branch label cut at 40 characters never cuts an emoji in half", () => {
   ));
   assert.match(html, new RegExp(`${"x".repeat(39)}\u{1F680}\u2026`, "u"));
   assert.doesNotMatch(html, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+});
+
+test("a row stands for every entry of its chain, the server's folded ones included", () => {
+  const arm = {
+    entry: msg("a2", "assistant", "答一"),
+    children: [],
+    compressedEntryIds: ["s1", "u2"],
+    branchPreview: { role: "user", text: "分支一" },
+  };
+  const chain = node(info("s0"), [arm]);
+  assert.deepEqual(compressChain(chain).entryIds, ["s0", "s1", "u2", "a2"]);
+  assert.deepEqual(rowEntryLabels(["s0", "s1", "u2", "a2"], { a2: "end", u2: "start", other: "elsewhere" }), ["start", "end"]);
+  assert.deepEqual(rowEntryLabels(["s0"], undefined), []);
+});
+
+test("a branch row shows the labels of the entries it stands for, as /tree does", () => {
+  const tree = [node(msg("u1", "user", "question"), [
+    {
+      entry: msg("a1", "assistant", "first answer"),
+      children: [],
+      compressedEntryIds: ["u2"],
+      branchPreview: { role: "user", text: "first follow-up" },
+    },
+    node(msg("a2", "assistant", "second answer")),
+  ])];
+  const render = (labels) => renderToStaticMarkup(React.createElement(
+    I18nProvider,
+    null,
+    React.createElement(BranchNavigator, {
+      tree,
+      activeLeafId: "a1",
+      onLeafChange() {},
+      open: true,
+      hasSession: true,
+      labels,
+    }),
+  ));
+
+  const html = render({ u2: "folded entry", a2: "second", u1: "trunk" });
+  const rows = html.split("data-branch-entry-labels").slice(1);
+  assert.equal(rows.length, 2);
+  assert.match(rows[0], /folded entry/);
+  assert.match(rows[0], /first follow-up/);
+  assert.match(rows[1], /second/);
+  // The trunk above the first branch point has no row, and no row takes its label.
+  assert.doesNotMatch(html, /trunk/);
+  assert.match(html, /title="Label: folded entry"/);
+
+  assert.doesNotMatch(render(undefined), /data-branch-entry-labels/);
+});
+
+test("a summary tree that keeps only the leaf's and the labeled folded ids draws the same panel", async () => {
+  const { projectTreeForResponse, toSummaryTree } = await jiti.import("@/lib/project-tree.ts");
+  const { SessionManager } = await jiti.import("@earendil-works/pi-coding-agent");
+  const manager = SessionManager.inMemory("/tmp");
+  const say = (role, text) => manager.appendMessage(role === "user"
+    ? { role, content: text, timestamp: 1 }
+    : { role, content: [{ type: "text", text }], stopReason: "stop", timestamp: 1 });
+  for (let i = 0; i < 300; i++) say(i % 2 ? "assistant" : "user", `trunk ${i}`);
+  const fork = manager.getLeafId();
+  for (let i = 0; i < 300; i++) say(i % 2 ? "user" : "assistant", `first arm ${i}`);
+  const firstArm = manager.getEntries().slice(-300).map((entry) => entry.id);
+  manager.branch(fork);
+  for (let i = 0; i < 200; i++) say(i % 2 ? "user" : "assistant", `second arm ${i}`);
+  const projected = projectTreeForResponse(manager.getTree());
+  const whole = toSummaryTree(projected);
+
+  const render = (tree, activeLeafId, labels) => renderToStaticMarkup(React.createElement(
+    I18nProvider,
+    null,
+    React.createElement(BranchNavigator, { tree, activeLeafId, onLeafChange() {}, open: true, hasSession: true, labels }),
+  ));
+  const labelSets = [undefined, { [firstArm[10]]: "mid arm", [firstArm[0]]: "arm start" }];
+  for (const labels of labelSets) {
+    for (const leafId of [manager.getLeafId(), firstArm.at(-1), firstArm[120], fork, null]) {
+      const kept = toSummaryTree(projected, { keepEntryId: (id) => id === leafId || Boolean(labels?.[id]) });
+      assert.equal(render(kept, leafId, labels), render(whole, leafId, labels));
+    }
+  }
+  const kept = toSummaryTree(projected, { keepEntryId: () => false });
+  assert.ok(JSON.stringify(kept).length * 3 < JSON.stringify(whole).length);
 });

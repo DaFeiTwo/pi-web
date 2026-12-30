@@ -1,14 +1,17 @@
 "use client";
 
 import type { MessageKey } from "@/lib/i18n/types";
-import { LLAMA_CPP_PROVIDER_ID } from "@/lib/provider-listing";
+import { isEnvironmentVariableLabel, LLAMA_CPP_PROVIDER_ID } from "@/lib/provider-listing";
 import { useState, useEffect, useCallback, useId, useMemo, useRef, type ButtonHTMLAttributes, type DragEvent } from "react";
+import { flushSync } from "react-dom";
+import { useBackToClose } from "@/hooks/useBackToClose";
 import { useI18n } from "@/hooks/useI18n";
 import type { ModelCatalogPreset, ModelCatalogRecommendation } from "@/lib/model-catalog";
 import type { DiscoveredModel } from "@/lib/model-discovery";
 import { ContextWindowError, normalizeContextWindowOverrides, withContextWindowOverride } from "@/lib/model-context";
 import { sameModelsConfigDraft } from "@/lib/settings-draft";
-import { checkProviderEntries, ProviderEntryError, type ProviderEntryProblem } from "@/lib/model-provider-check";
+import { loadFoldedProviders, saveProviderFolded } from "@/lib/provider-folds";
+import { checkProviderEntries, isOverridesOnly, ProviderEntryError, type ProviderEntryProblem } from "@/lib/model-provider-check";
 import { checkImageMaxBytes, DEFAULT_IMAGE_MAX_BYTES, formatImageBytes, ImageMaxBytesError, imageMaxBytes, parseImageMaxBytes, withImageMaxBytes } from "@/lib/model-image-limits";
 import { checkSamplingParams, parseSamplingParamsText, samplingParamsApply, SamplingParamsError, samplingParamsText, syncSamplingParamsText, validSamplingParams, type SamplingParamsField } from "@/lib/model-sampling-params";
 import { isRecord } from "@/lib/is-record";
@@ -16,6 +19,7 @@ import type { ModelContextSettings } from "./ModelContextWindow";
 import {
   getLastSettingsSelection,
   setLastSettingsSelection,
+  type ModelsSettingsTarget,
 } from "@/lib/settings-navigation";
 import {
   hasModelCostDraftValue,
@@ -49,6 +53,7 @@ import {
   type ModelOrderChange,
 } from "./models-config-helpers";
 import { EyeIcon, EyeOffIcon } from "./PasswordIcons";
+import { ChevronIcon } from "./SidebarIcons";
 import {
   ConfigButton,
   ConfigDetail,
@@ -101,6 +106,8 @@ interface ApiKeyProvider {
   displayName: string;
   configured: boolean;
   source?: string;
+  /** What the server's environment has for it, when the key comes from there. */
+  sourceLabel?: string;
   /** auth.json holds a key for it that does not resolve (a failing `!command`). */
   unresolved?: true;
   modelCount: number;
@@ -218,15 +225,6 @@ function customSelectionExists(config: ModelsJson, selection: Selection): boolea
   return Boolean(config.providers?.[selection.providerName]?.models?.[selection.index]);
 }
 
-/**
- * An entry holding only model overrides belongs to its managed provider. An
- * empty `modelOverrides` overrides nothing and pi refuses it, so that entry
- * stays a listed custom provider Save can select to be deleted (#1353).
- */
-function isOverridesOnly(entry: ProviderEntry): boolean {
-  return Object.keys(entry).length === 1 && Object.keys(entry.modelOverrides ?? {}).length > 0;
-}
-
 const API_OPTIONS = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"] as const;
 
 const PROVIDER_ENTRY_MESSAGES: Record<ProviderEntryProblem, MessageKey> = {
@@ -253,6 +251,10 @@ function TextInput({ value, onChange, placeholder, mono, inputMode }: { value: s
     style={{ ...inputStyle, fontFamily: mono ? "var(--font-mono)" : "inherit" }} />;
 }
 
+/**
+ * An API key, dots until the eye is pressed. The dots are CSS on a text box, never a password box:
+ * password managers take one in Settings for a login form and offer to save the key it holds.
+ */
 function SecretTextInput({
   value,
   onChange,
@@ -284,17 +286,20 @@ function SecretTextInput({
   return (
     <div style={{ position: "relative", width: "100%", ...style }}>
       <input
-        type={visible ? "text" : "password"}
+        type="text"
+        className={visible ? undefined : "config-secret-input"}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={onKeyDown}
         placeholder={placeholder}
         style={{ ...inputStyle, paddingRight: 34, fontFamily: mono ? "var(--font-mono)" : "inherit" }}
         autoComplete={autoComplete}
+        autoCapitalize="off"
+        autoCorrect="off"
         spellCheck={spellCheck}
         enterKeyHint={enterKeyHint}
       />
-      <button
+      {value && <button
         type="button"
         onClick={() => setVisible((v) => !v)}
          aria-label={visible ? t("i18n.hideDetails") : t("i18n.showDetails")}
@@ -317,7 +322,7 @@ function SecretTextInput({
         }}
       >
         {visible ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />}
-      </button>
+      </button>}
     </div>
   );
 }
@@ -1643,7 +1648,7 @@ function OAuthDetail({ provider, onRefresh, enabledModels, contextSettings }: {
     loginState.phase === "prompt" || loginState.phase === "select";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: provider.loggedIn && loginState.phase === "idle" ? 0 : 16 }}>
+    <div style={{ display: "flex", flexGrow: 1, flexDirection: "column", gap: provider.loggedIn && loginState.phase === "idle" ? 0 : 16 }}>
       <ConfigDetailHeader>
         <ConfigDetailHeaderInfo>
           <SectionTitle>{t("i18n.subscription")}</SectionTitle>
@@ -1677,7 +1682,7 @@ function OAuthDetail({ provider, onRefresh, enabledModels, contextSettings }: {
                   size="small"
                   onClick={handleLogout}
                 >
-                   {t("i18n.disconnect")}
+                   {t("i18n.delete")}
                 </ConfigButton>
               )}
             </>
@@ -1791,7 +1796,7 @@ function OAuthDetail({ provider, onRefresh, enabledModels, contextSettings }: {
 // ── API Key detail ────────────────────────────────────────────────────────────
 
 // pi's default router address (`/login llama.cpp`, docs/llama-cpp.md).
-const DEFAULT_LLAMA_ROUTER_URL = "http://127.0.0.1:8080";
+const DEFAULT_LLAMA_ROUTER_URL = "http://127.0.0.1:9931";
 
 function ApiKeyDetail({ provider, onRefresh, enabledModels, contextSettings }: {
   provider: ApiKeyProvider; onRefresh: () => void; enabledModels: EnabledModelsController;
@@ -1806,7 +1811,14 @@ function ApiKeyDetail({ provider, onRefresh, enabledModels, contextSettings }: {
   const [savedOk, setSavedOk] = useState(false);
   const { t } = useI18n();
   const canSave = Boolean(llama ? serverUrl.trim() : apiKey.trim());
-  const hasStoredKey = provider.configured || Boolean(provider.unresolved);
+  const hasKey = provider.configured || Boolean(provider.unresolved);
+  // Delete removes the key in auth.json. One from the server's environment is not there.
+  const hasStoredKey = provider.source === "stored" || Boolean(provider.unresolved);
+  const configuredText = !provider.sourceLabel
+    ? t("i18n.configured")
+    : isEnvironmentVariableLabel(provider.sourceLabel)
+      ? t("models.keyFromEnvironment", { name: provider.sourceLabel })
+      : provider.sourceLabel;
   const statusColor = provider.configured ? "var(--success)" : provider.unresolved ? "var(--danger)" : undefined;
 
   async function handleSave() {
@@ -1824,7 +1836,6 @@ function ApiKeyDetail({ provider, onRefresh, enabledModels, contextSettings }: {
       setApiKey("");
       if (llama) {
         setServerUrl("");
-        enabledModels.refresh();
         if (!d.catalog?.completed) setError(t(d.catalog?.reason === "offline" ? "models.catalogOffline" : "models.catalogUnreachable"));
       }
       setSavedOk(true);
@@ -1852,7 +1863,7 @@ function ApiKeyDetail({ provider, onRefresh, enabledModels, contextSettings }: {
   }, [provider.id, onRefresh]);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+    <div style={{ display: "flex", flexGrow: 1, flexDirection: "column", gap: 16 }}>
       <ConfigDetailHeader>
         <ConfigDetailHeaderInfo>
           <SectionTitle>{llama ? provider.displayName : "API Key"}</SectionTitle>
@@ -1861,7 +1872,7 @@ function ApiKeyDetail({ provider, onRefresh, enabledModels, contextSettings }: {
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <span style={{ width: 7, height: 7, borderRadius: "50%", background: statusColor ?? "var(--border)", display: "inline-block" }} />
             <span style={{ fontSize: 11, color: statusColor ?? "var(--text-dim)" }}>
-               {provider.configured ? t("i18n.configured") : provider.unresolved ? t("models.storedKeyUnresolved") : t("i18n.notConfigured")}
+               {provider.configured ? configuredText : provider.unresolved ? t("models.storedKeyUnresolved") : t("i18n.notConfigured")}
             </span>
           </div>
           {hasStoredKey && (
@@ -1871,7 +1882,7 @@ function ApiKeyDetail({ provider, onRefresh, enabledModels, contextSettings }: {
               onClick={handleRemove}
               disabled={removing}
             >
-               {removing ? t("i18n.removing") : t("i18n.disconnect")}
+               {removing ? t("i18n.removing") : t("i18n.delete")}
             </ConfigButton>
           )}
         </ConfigDetailActions>
@@ -1884,7 +1895,7 @@ function ApiKeyDetail({ provider, onRefresh, enabledModels, contextSettings }: {
             onChange={(event) => setServerUrl(event.target.value)} spellCheck={false} />
         </label>
       )}
-      {!llama && !hasStoredKey && (
+      {!llama && !hasKey && (
         <p style={{ margin: 0, fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
           {provider.modelCount === 1
             ? t("models.apiKeyEnableOne", { provider: provider.displayName })
@@ -1901,7 +1912,7 @@ function ApiKeyDetail({ provider, onRefresh, enabledModels, contextSettings }: {
             if (e.key === "Enter") handleSave();
           }}
           enterKeyHint="done"
-          placeholder={llama ? t("models.optionalApiKey") : hasStoredKey ? t("models.replaceApiKey") : "sk-…"}
+          placeholder={llama ? t("models.optionalApiKey") : hasKey ? t("models.replaceApiKey") : "sk-…"}
           style={{ flex: 1 }}
           autoComplete="off"
           spellCheck={false}
@@ -1965,6 +1976,8 @@ function AddProviderPicker({
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => { setTimeout(() => inputRef.current?.focus(), 30); }, []);
+  // Android's Back closes the picker, not Settings under it.
+  useBackToClose(true, onClose);
 
   const q = search.trim().toLowerCase();
 
@@ -2092,8 +2105,10 @@ function AddProviderPicker({
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyChange }: {
+export function ModelsConfig({ onClose, embedded = false, cwd = null, initialTarget = null, onDirtyChange }: {
   onClose: () => void; embedded?: boolean; cwd?: string | null;
+  /** The pane to open on instead of the remembered one, or the Add provider picker. */
+  initialTarget?: ModelsSettingsTarget | null;
   /** Reports whether closing Settings would discard a models.json draft. */
   onDirtyChange?: (dirty: boolean) => void;
 }) {
@@ -2112,7 +2127,9 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
   // would not contain the file's providers, and a save replaces the whole file.
   const [loadError, setLoadError] = useState<string | null>(null);
   const [savedOk, setSavedOk] = useState(false);
-  const [selection, setSelection] = useState<Selection | null>(readRememberedSelection);
+  const [selection, setSelection] = useState<Selection | null>(() => initialTarget && initialTarget.type !== "add-provider"
+    ? { type: initialTarget.type, providerId: initialTarget.providerId }
+    : readRememberedSelection());
   const [oauthProviders, setOauthProviders] = useState<OAuthProvider[]>([]);
   const [apiKeyProviders, setApiKeyProviders] = useState<ApiKeyProvider[]>([]);
   /** Runtime display names of every provider, including ones with no chat models. */
@@ -2121,7 +2138,14 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
   const [savedNames, setSavedNames] = useState<Map<string, string>>(() => new Map());
   /** Set once the provider lists have answered; until then an overrides-only entry may be a managed provider's. */
   const [authListed, setAuthListed] = useState(false);
-  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(initialTarget?.type === "add-provider");
+  // A provider's pane asked for is the detail, on a phone too, as a row's click opens it.
+  const openTargetDetailRef = useRef(initialTarget !== null && initialTarget.type !== "add-provider");
+  useEffect(() => {
+    if (!openTargetDetailRef.current) return;
+    openTargetDetailRef.current = false;
+    openDetail();
+  }, [openDetail]);
   /** Provider ids as models.json has them on disk, and where renames moved them. */
   const savedProvidersRef = useRef<Set<string>>(new Set());
   const renamesRef = useRef<Map<string, string>>(new Map());
@@ -2143,6 +2167,18 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
    */
   const [modelSelection, setModelSelection] = useState<{ providerName: string; indices: Set<number> } | null>(null);
   const selectionAnchorRef = useRef<number | null>(null);
+  /** Custom providers whose models are not listed; they show how many they have (#2389). */
+  const [foldedProviders, setFoldedProviders] = useState<ReadonlySet<string>>(() => loadFoldedProviders("settings"));
+  const setProviderFolded = useCallback((name: string, folded: boolean) => {
+    setFoldedProviders((prev) => {
+      if (prev.has(name) === folded) return prev;
+      const next = new Set(prev);
+      if (folded) next.add(name);
+      else next.delete(name);
+      return next;
+    });
+    saveProviderFolded("settings", name, folded);
+  }, []);
   /** Receives the focus a removed Select button cannot keep, so Escape still reaches the panel. */
   const selectAllModelsRef = useRef<HTMLButtonElement | null>(null);
   const selectingProviderRef = useRef<string | null>(null);
@@ -2163,6 +2199,13 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
     })
     .catch(() => false)
     .finally(() => setAuthListed(true)), []);
+
+  // A key or a sign-in decides which providers have models, so the switches are read again too.
+  const { refresh: refreshEnabledModels } = enabledModels;
+  const refreshAfterAuthChange = useCallback(() => {
+    void refreshAuthProviders();
+    refreshEnabledModels();
+  }, [refreshAuthProviders, refreshEnabledModels]);
 
   useEffect(() => {
     fetch("/api/models-config")
@@ -2259,8 +2302,10 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
     let n = 1;
     while (config.providers?.[finalName]) finalName = `new-provider-${n++}`;
     setConfig((prev) => ({ ...prev, providers: { ...(prev.providers ?? {}), [finalName]: { api: "openai-completions" } } }));
+    // An earlier provider may have been folded under this name.
+    setProviderFolded(finalName, false);
     setSelection({ type: "provider", name: finalName });
-  }, [config.providers]);
+  }, [config.providers, setProviderFolded]);
 
   const updateProvider = useCallback((name: string, p: ProviderEntry) => {
     setConfig((prev) => ({ ...prev, providers: { ...(prev.providers ?? {}), [name]: p } }));
@@ -2278,6 +2323,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
     if (!next) return null;
     setConfig(next);
     setProviderNameDraft(null);
+    setProviderFolded(newName, foldedProviders.has(oldName));
     setSelection((prev) => {
       if (!prev) return prev;
       if (prev.type === "provider" && prev.name === oldName) return { type: "provider", name: newName };
@@ -2285,7 +2331,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
       return prev;
     });
     return next;
-  }, []);
+  }, [foldedProviders, setProviderFolded]);
 
   const renameProvider = useCallback((oldName: string, newName: string) => {
     if (applyProviderRename(config, oldName, newName)) setSaveError(null);
@@ -2438,11 +2484,12 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
   const startModelSelection = useCallback((providerName: string, indices: Iterable<number> = [], anchor: number | null = null) => {
     // Entering closes the model detail and leaves no drag state behind.
     setSelection({ type: "provider", name: providerName });
+    setProviderFolded(providerName, false);
     setModelSelection({ providerName, indices: new Set(indices) });
     selectionAnchorRef.current = anchor;
     draggedModelRef.current = null;
     setModelDrop(null);
-  }, []);
+  }, [setProviderFolded]);
 
   const exitModelSelection = useCallback(() => {
     setModelSelection(null);
@@ -2450,6 +2497,12 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
     draggedModelRef.current = null;
     setModelDrop(null);
   }, []);
+
+  const toggleProviderModels = (providerName: string) => {
+    // Its rows and their footer go, so a selection there could be neither seen nor deleted.
+    if (modelSelection?.providerName === providerName) exitModelSelection();
+    setProviderFolded(providerName, !foldedProviders.has(providerName));
+  };
 
   const toggleSelectedModel = (providerName: string, index: number, shiftKey: boolean) => {
     if (!modelSelection || modelSelection.providerName !== providerName) return;
@@ -2573,12 +2626,12 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
     if (selection.type === "oauth") {
       const p = oauthProviders.find((p) => p.id === selection.providerId);
       if (!p) return null;
-      return <OAuthDetail key={p.id} provider={p} onRefresh={refreshAuthProviders} enabledModels={enabledModels} contextSettings={contextSettings(p.id)} />;
+      return <OAuthDetail key={p.id} provider={p} onRefresh={refreshAfterAuthChange} enabledModels={enabledModels} contextSettings={contextSettings(p.id)} />;
     }
     if (selection.type === "apikey") {
       const p = apiKeyProviders.find((p) => p.id === selection.providerId);
       if (!p) return null;
-      return <ApiKeyDetail key={p.id} provider={p} onRefresh={refreshAuthProviders} enabledModels={enabledModels} contextSettings={contextSettings(p.id)} />;
+      return <ApiKeyDetail key={p.id} provider={p} onRefresh={refreshAfterAuthChange} enabledModels={enabledModels} contextSettings={contextSettings(p.id)} />;
     }
     if (selection.type === "provider") {
       const provider = config.providers?.[selection.name];
@@ -2686,28 +2739,37 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
                 const models = pData.models ?? [];
                 const selecting = modelSelection?.providerName === pName;
                 const selectedCount = selecting ? modelSelection.indices.size : 0;
+                const isOpen = !foldedProviders.has(pName);
+                const label = customProviderLabel(pName, pData);
                 return (
                   <div key={pName} style={{ marginBottom: 2 }}>
-                    {/* Provider row */}
-                    <ConfigSidebarItem
-                      onClick={() => setSelection({ type: "provider", name: pName })}
-                      active={isProviderSelected}
-                    >
-                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ color: "var(--text-dim)", flexShrink: 0 }}>
-                        <rect x="4" y="4" width="16" height="16" rx="2" /><rect x="9" y="9" width="6" height="6" />
-                        <line x1="9" y1="1" x2="9" y2="4" /><line x1="15" y1="1" x2="15" y2="4" />
-                        <line x1="9" y1="20" x2="9" y2="23" /><line x1="15" y1="20" x2="15" y2="23" />
-                        <line x1="20" y1="9" x2="23" y2="9" /><line x1="20" y1="14" x2="23" y2="14" />
-                        <line x1="1" y1="9" x2="4" y2="9" /><line x1="1" y1="14" x2="4" y2="14" />
-                      </svg>
-                      <ConfigSidebarText className="is-grow">
-                        {customProviderLabel(pName, pData)}
-                      </ConfigSidebarText>
-                      {scopeBadge(pName)}
-                    </ConfigSidebarItem>
+                    {/* Provider row: the chevron only folds, the row opens the provider and lists its models. */}
+                    <div className="models-sidebar-provider">
+                      <button
+                        type="button"
+                        className="models-sidebar-provider-toggle"
+                        aria-expanded={isOpen}
+                        aria-label={`${t(isOpen ? "i18n.collapse" : "i18n.expand")}: ${label}`}
+                        title={t(isOpen ? "i18n.collapse" : "i18n.expand")}
+                        onClick={() => toggleProviderModels(pName)}
+                      >
+                        <ChevronIcon size={12} strokeWidth={3} className={`session-tree-chevron${isOpen ? " is-open" : ""}`} />
+                      </button>
+                      <ConfigSidebarItem
+                        onClick={() => {
+                          setSelection({ type: "provider", name: pName });
+                          setProviderFolded(pName, false);
+                        }}
+                        active={isProviderSelected}
+                        className="models-sidebar-provider-item"
+                      >
+                        <ConfigSidebarText className="is-grow">{label}</ConfigSidebarText>
+                        {scopeBadge(pName) ?? (!isOpen && <span className="models-sidebar-badge">{models.length}</span>)}
+                      </ConfigSidebarItem>
+                    </div>
 
                     {/* Model rows */}
-                    {models.map((m, i) => {
+                    {isOpen && models.map((m, i) => {
                       const isModelSelected = selection?.type === "model" && selection.providerName === pName && selection.index === i;
                       const isChecked = selecting && modelSelection.indices.has(i);
                       let modelKey = modelKeysRef.current.get(m);
@@ -2767,7 +2829,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
                     })}
 
                     {/* Keyed apart, so the Select button unmounts instead of becoming Delete and keeping the focus. */}
-                    {selecting ? (
+                    {!isOpen ? null : selecting ? (
                       <div key="selecting" className="models-sidebar-model-footer models-sidebar-selection-footer">
                         <button
                           type="button"
@@ -2804,7 +2866,13 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
                       <div key="footer" className="models-sidebar-model-footer">
                         <ConfigSidebarItem
                           className="models-sidebar-indented-item models-sidebar-add-item"
-                          onClick={(e) => { e.stopPropagation(); addModel(pName); }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const footer = e.currentTarget.parentElement;
+                            flushSync(() => addModel(pName));
+                            // The footer stays in view over a long list: bring the new last row above it.
+                            footer?.previousElementSibling?.scrollIntoView({ block: "nearest" });
+                          }}
                         >
                           <ConfigSidebarText>+ {t("i18n.model")}</ConfigSidebarText>
                         </ConfigSidebarItem>
@@ -2858,7 +2926,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
           <ConfigButton
             variant="primary"
             onClick={handleSave}
-            disabled={saving || savedOk || loadError !== null}
+            disabled={saving || savedOk || !dirty}
             className={savedOk ? "is-success" : undefined}
           >
             {savedOk && (
