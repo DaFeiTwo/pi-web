@@ -189,7 +189,7 @@ export function statusColor(status: SubagentSessionStatus): string {
 export function StatusIcon({ status }: { status: SubagentSessionStatus }) {
   if (status === "running" || status === "starting") {
     return (
-      <svg className="animate-spin" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <svg className="animate-spin motion-reduce:animate-none" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="2" opacity="0.25" />
         <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
       </svg>
@@ -553,6 +553,13 @@ export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, r
               type="search"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
+              // The first Escape clears the search, the next one closes the switcher.
+              onKeyDown={(event) => {
+                if (event.key !== "Escape" || !query || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                event.preventDefault();
+                event.stopPropagation();
+                setQuery("");
+              }}
               placeholder={t("agentSwitcher.search")}
               aria-label={t("agentSwitcher.search")}
               style={{

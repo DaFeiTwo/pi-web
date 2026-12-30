@@ -9,6 +9,7 @@
 // as body text inside the outer one.
 
 import { SESSION_REFERENCE_TAG } from "./session-reference";
+import { skillExpansionToCommand } from "./slash-display";
 
 export interface SessionReferenceView {
   kind: "reference";
@@ -98,13 +99,20 @@ export function sessionReferencesAsMentions(text: string): string {
     .join("\n\n");
 }
 
+/** A user message's text as any label reads it: a skill as the `/skill:` command
+ *  that was typed, a quoted session as `#title`. */
+export function userMessageLabel(text: string): string {
+  return skillExpansionToCommand(text) ?? sessionReferencesAsMentions(text);
+}
+
 /** Split a message's text at its reference blocks: what the user typed around
  *  them, and one segment per block, in order. An unclosed tag is left as text,
  *  so a message that only mentions the syntax never loses its tail. */
 export function splitSessionReferences(text: string): MessageSegment[] {
   const segments: MessageSegment[] = [];
   const pushText = (value: string) => {
-    const trimmed = value.replace(/^\n+/, "").replace(/\s+$/, "");
+    // Not `/\s+$/`: it is tried from every space of every run inside the text (quadratic).
+    const trimmed = value.replace(/^\n+/, "").trimEnd();
     if (trimmed) segments.push({ kind: "text", text: trimmed });
   };
   const openTags = OPEN_TAG_RE();
